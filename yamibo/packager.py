@@ -3,15 +3,20 @@
 import asyncio
 import os
 import re
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import img2pdf
+from PIL import Image, ImageOps
 
 from yamibo.utils import FORWARD_CHUNK, chunk_list, fmt_comic_header
 
 SAFE_NAME_RE = re.compile(r'[\\/:*?"<>|]')
+
+# img2pdf 原生支持透明通道的格式，其余格式（如 WebP）需先压平 alpha。
+_ALPHA_NATIVE_FORMATS = {"PNG", "GIF", "JPEG2000"}
 
 
 @dataclass
@@ -147,10 +152,31 @@ class Packager:
     @staticmethod
     def build_pdf(files: list[Path], out: Path) -> Path:
         # 部分论坛图片 EXIF Orientation 为无效值(0)，用 ifvalid 忽略
-        out.write_bytes(
-            img2pdf.convert([str(f) for f in files], rotation=img2pdf.Rotation.ifvalid)
-        )
+        with tempfile.TemporaryDirectory(dir=out.parent) as td:
+            prepared = [Packager._prepare_pdf_image(f, Path(td)) for f in files]
+            out.write_bytes(
+                img2pdf.convert([str(f) for f in prepared], rotation=img2pdf.Rotation.ifvalid)
+            )
         return out
+
+    @staticmethod
+    def _prepare_pdf_image(src: Path, tmp_dir: Path) -> Path:
+        """img2pdf 仅原生支持 PNG/GIF/JPEG2000 的透明通道，WebP 等格式带 alpha
+        会抛 AlphaChannelError。这类图合成白底转 RGB PNG 后再交给 img2pdf。"""
+        try:
+            im = Image.open(src)
+        except Exception:
+            return src  # 交给 img2pdf 自行判断/报错
+        with im:
+            has_alpha = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
+            if not has_alpha or im.format in _ALPHA_NATIVE_FORMATS:
+                return src
+            rgba = ImageOps.exif_transpose(im).convert("RGBA")
+            rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+            rgb.paste(rgba, mask=rgba.getchannel("A"))
+            dst = tmp_dir / f"{src.stem}.png"
+            rgb.save(dst, "PNG")
+            return dst
 
     @staticmethod
     def build_zip(files: list[Path], out: Path) -> Path:

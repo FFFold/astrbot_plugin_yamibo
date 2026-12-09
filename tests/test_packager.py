@@ -188,6 +188,15 @@ def test_pdf_build(tmp_path):
     assert out.read_bytes().startswith(b"%PDF")
 
 
+def test_pdf_build_alpha_webp(tmp_path):
+    from PIL import Image
+
+    p = tmp_path / "alpha.webp"
+    Image.new("RGBA", (10, 10), (255, 0, 0, 128)).save(p, lossless=True)
+    out = Packager.build_pdf([p], tmp_path / "out.pdf")
+    assert out.read_bytes().startswith(b"%PDF")
+
+
 def test_zip_build(tmp_path):
     p1 = tmp_path / "a.png"
     _make_png(p1, (1, 2, 3))
