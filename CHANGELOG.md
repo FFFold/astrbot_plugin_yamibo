@@ -2,6 +2,12 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.7] - 2026-12-09
+
+### 修复
+
+- **PDF 打包遇透明 WebP 失败**：漫画帖包含带透明通道的 WebP（及其他 img2pdf 不原生支持 alpha 的格式）时，`漫画 … pdf` 会整本打包失败并提示 `This function must not be called on images with alpha`；现在这类图片先合成白底转 RGB 再合并，PNG/GIF/JPEG2000 等原生支持透明的格式保持原样
+
 ## [0.2.6] - 2026-11-16
 
 ### 新增
