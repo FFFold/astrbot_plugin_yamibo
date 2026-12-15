@@ -2,6 +2,12 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- **签到失效（WAF 挑战求解失败）**：论坛 WAF 更新后仅 `plugin.php` 返回 405 挑战页，首页与帖子页直接 200；现改为从受保护接口/405 响应体获取挑战脚本，收到 405 时强制重新求解并保留 60 秒失败退避
+
 ## [0.2.7] - 2026-12-09
 
 ### 修复

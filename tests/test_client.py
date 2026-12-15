@@ -199,7 +199,7 @@ async def test_get_text_waf_fail_respects_backoff(server, monkeypatch):
         base_url=f"http://{srv.host}:{srv.port}",
     )
 
-    async def fake_solve():
+    async def fake_solve(challenge_html=None):
         return None
 
     monkeypatch.setattr(client, "_solve", fake_solve)
@@ -209,6 +209,172 @@ async def test_get_text_waf_fail_respects_backoff(server, monkeypatch):
         with pytest.raises(WafError):
             await client.get_text("/page")
         assert calls["count"] == 1  # 只打了 1 次请求，没有 405 后的重复轰炸
+    finally:
+        await client.close()
+
+
+async def test_start_challenges_from_protected_path_not_root(aiohttp_server):
+    """新 WAF 行为：首页 200 不再下发挑战，只有 plugin.php 返回 405 挑战页。"""
+    calls = {"root": 0, "protected": 0, "js": 0, "cookies_seen": []}
+
+    async def root_handler(request):
+        calls["root"] += 1
+        return web.Response(text="<html><body>home</body></html>")
+
+    async def protected_handler(request):
+        calls["protected"] += 1
+        cookie = request.headers.get("Cookie", "")
+        calls["cookies_seen"].append(cookie)
+        if "nox_jst_v1=2.0_1234_testtoken" in cookie:
+            return web.Response(text=LOGGED_IN)
+        return web.Response(status=405, text=CHALLENGE_405)
+
+    async def js_handler(request):
+        calls["js"] += 1
+        return web.Response(text=CHALLENGE_JS)
+
+    app = web.Application()
+    app.router.add_get("/", root_handler)
+    app.router.add_get("/plugin.php", protected_handler)
+    app.router.add_get("/sd5prgymvjlf4cklsqkz91do2mhorb/static/wb/2.1/nox_20260413.js", js_handler)
+    srv = await aiohttp_server(app)
+    client = ForumClient(
+        auth="AUTH", saltkey="SALT",
+        user_agent="Mozilla/5.0 Test UA",
+        base_url=f"http://{srv.host}:{srv.port}",
+    )
+    await client.start()
+    try:
+        html = await client.get_text("/plugin.php?id=zqlj_sign")
+        assert "discuz_uid" in html
+        assert calls["root"] == 0
+        assert calls["protected"] == 2  # 启动探测 405 + 带 token 请求 200
+        assert calls["js"] == 1
+        assert any("nox_jst_v1=2.0_1234_testtoken" in c for c in calls["cookies_seen"])
+    finally:
+        await client.close()
+
+
+async def test_405_solves_challenge_from_response_body(aiohttp_server):
+    """探测接口未返回挑战时，应直接使用 405 响应体里的挑战页求解。"""
+    calls = {"root": 0, "probe": 0, "page": 0, "js": 0}
+
+    async def root_handler(request):
+        calls["root"] += 1
+        return web.Response(text="<html><body>home</body></html>")
+
+    async def probe_handler(request):
+        calls["probe"] += 1
+        return web.Response(text=LOGGED_IN)  # 探测无挑战
+
+    async def page_handler(request):
+        calls["page"] += 1
+        cookie = request.headers.get("Cookie", "")
+        if "nox_jst_v1=2.0_1234_testtoken" in cookie:
+            return web.Response(text=LOGGED_IN)
+        return web.Response(status=405, text=CHALLENGE_405)
+
+    async def js_handler(request):
+        calls["js"] += 1
+        return web.Response(text=CHALLENGE_JS)
+
+    app = web.Application()
+    app.router.add_get("/", root_handler)
+    app.router.add_get("/plugin.php", probe_handler)
+    app.router.add_get("/protected", page_handler)
+    app.router.add_get("/sd5prgymvjlf4cklsqkz91do2mhorb/static/wb/2.1/nox_20260413.js", js_handler)
+    srv = await aiohttp_server(app)
+    client = ForumClient(
+        auth="AUTH", saltkey="SALT",
+        user_agent="Mozilla/5.0 Test UA",
+        base_url=f"http://{srv.host}:{srv.port}",
+    )
+    await client.start()
+    try:
+        html = await client.get_text("/protected")
+        assert "discuz_uid" in html
+        assert calls["root"] == 0
+        assert calls["page"] == 2  # 405 + 求解后重试 200
+        assert calls["js"] == 1
+    finally:
+        await client.close()
+
+
+async def test_probe_no_challenge_reuses_valid_token_without_backoff(aiohttp_server):
+    """探测页因旧 token 仍有效而返回 200：视为有效并刷新本地 TTL，不进入退避。"""
+    calls = {"probe": 0, "js": 0}
+
+    async def probe_handler(request):
+        calls["probe"] += 1
+        cookie = request.headers.get("Cookie", "")
+        if "nox_jst_v1=2.0_1234_testtoken" in cookie:
+            return web.Response(text=LOGGED_IN)
+        return web.Response(status=405, text=CHALLENGE_405)
+
+    async def js_handler(request):
+        calls["js"] += 1
+        return web.Response(text=CHALLENGE_JS)
+
+    app = web.Application()
+    app.router.add_get("/plugin.php", probe_handler)
+    app.router.add_get("/sd5prgymvjlf4cklsqkz91do2mhorb/static/wb/2.1/nox_20260413.js", js_handler)
+    srv = await aiohttp_server(app)
+    client = ForumClient(
+        auth="AUTH", saltkey="SALT",
+        user_agent="Mozilla/5.0 Test UA",
+        base_url=f"http://{srv.host}:{srv.port}",
+    )
+    await client.start()
+    try:
+        assert calls["probe"] == 1 and calls["js"] == 1
+        client._token_solved_at = time.monotonic() - TOKEN_TTL - 1
+        assert await client.refresh_token() is True
+        assert calls["probe"] == 2 and calls["js"] == 1
+        assert await client.refresh_token() is True  # 本地 TTL 已刷新，不再探测
+        assert calls["probe"] == 2
+        assert time.monotonic() - client._solve_fail_at > SOLVE_BACKOFF_SEC
+    finally:
+        await client.close()
+
+
+async def test_405_forces_resolve_even_with_locally_fresh_token(aiohttp_server):
+    """持有本地未过期但已被服务端拒绝的 token 时，收到 405 应强制重新求解。"""
+    calls = {"page": 0, "js": 0}
+
+    async def probe_handler(request):
+        return web.Response(status=405, text=CHALLENGE_405)
+
+    async def page_handler(request):
+        calls["page"] += 1
+        cookie = request.headers.get("Cookie", "")
+        if "nox_jst_v1=2.0_1234_testtoken" in cookie:
+            return web.Response(text=LOGGED_IN)
+        return web.Response(status=405, text=CHALLENGE_405)
+
+    async def js_handler(request):
+        calls["js"] += 1
+        return web.Response(text=CHALLENGE_JS)
+
+    app = web.Application()
+    app.router.add_get("/plugin.php", probe_handler)
+    app.router.add_get("/protected", page_handler)
+    app.router.add_get("/sd5prgymvjlf4cklsqkz91do2mhorb/static/wb/2.1/nox_20260413.js", js_handler)
+    srv = await aiohttp_server(app)
+    client = ForumClient(
+        auth="AUTH", saltkey="SALT",
+        user_agent="Mozilla/5.0 Test UA",
+        base_url=f"http://{srv.host}:{srv.port}",
+    )
+    await client.start()
+    try:
+        client._nox_token = "old-rejected-token"
+        client._token_solved_at = time.monotonic()
+        client._apply_static_cookies()
+        html = await client.get_text("/protected")
+        assert "discuz_uid" in html
+        assert calls["page"] == 2
+        assert calls["js"] == 2  # 启动 1 次 + 405 强制重解 1 次
+        assert client._nox_token == "2.0_1234_testtoken"
     finally:
         await client.close()
 

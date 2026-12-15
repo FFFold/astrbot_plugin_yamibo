@@ -83,15 +83,18 @@ async def check_login(client: ForumClient) -> bool:
 async def check_concurrent_refresh(client: ForumClient) -> None:
     """强制 token 过期后 3 路并发刷新：只应求解 1 次（P0-4 锁合并）。
 
-    真实论坛在 token 仍有效时不返回挑战页，_solve 会得到 None（无挑战可解），
-    这是预期行为：锁合并的核心断言是「并发下只求解一次、结果一致」。
+    当前 WAF 下只有 plugin.php 返回挑战；若旧 token 仍被服务端接受，探测返回 200 无挑战，
+    refresh_token 会续期本地 TTL 并返回 True——这同样是「只求解一次、结果一致」。
     """
     orig = client._solve
+    orig_token = client._nox_token
+    orig_solved_at = client._token_solved_at
+    orig_fail_at = client._solve_fail_at
     calls = {"n": 0}
 
-    async def counting_solve():
+    async def counting_solve(challenge_html: str | None = None):
         calls["n"] += 1
-        return await orig()
+        return await orig(challenge_html)
 
     client._solve = counting_solve
     client._token_solved_at = 0.0  # 强制过期触发刷新
@@ -103,13 +106,29 @@ async def check_concurrent_refresh(client: ForumClient) -> None:
             ok("A-token 并发刷新", f"3 路并发仅求解 1 次，结果一致={results[0]}")
         else:
             fail("A-token 并发刷新", f"results={results} solve_calls={calls['n']}")
-        # 求解失败进入退避：立即再刷新不应重复求解（P0-4 退避）
-        if await client.refresh_token() is False and calls["n"] == 1:
+
+        # 模拟挑战求解真正失败：进入退避，60s 窗口内不再重复求解（P0-4 退避）
+        async def failing_solve(challenge_html: str | None = None):
+            calls["n"] += 1
+            return None
+
+        client._solve = failing_solve
+        client._nox_token = None
+        client._token_solved_at = 0.0
+        client._solve_fail_at = 0.0
+        before = calls["n"]
+        first = await client.refresh_token()
+        second = await client.refresh_token()
+        if first is False and second is False and calls["n"] == before + 1:
             ok("A-求解失败退避", "60s 窗口内不再重复求解")
         else:
-            fail("A-求解失败退避", f"solve_calls={calls['n']}")
+            fail("A-求解失败退避", f"results=({first},{second}) solve_calls={calls['n']}")
     finally:
         client._solve = orig
+        client._nox_token = orig_token
+        client._token_solved_at = orig_solved_at
+        client._solve_fail_at = orig_fail_at
+        client._apply_static_cookies()
 
 
 async def check_subscription(client: ForumClient) -> tuple[list[str], list[str]]:

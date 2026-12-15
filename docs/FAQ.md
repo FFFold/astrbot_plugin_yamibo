@@ -19,7 +19,7 @@ Discuz 的登录态校验依赖 `auth + saltkey` 的组合。只填 `auth` 会�
 
 插件内置求解器自动刷新 WAF token（`nox_jst_v1`），一般无需干预。如果持续失败：
 
-1. 在浏览器中打开一次论坛首页（刷新 WAF 会话）
+1. 在浏览器中打开一次论坛签到页（`https://bbs.yamibo.com/plugin.php?id=zqlj_sign`，触发 WAF 下发挑战）
 2. 把浏览器 Cookie 中的 `nox_jst_v1` 值填入配置 `login.manual_nox_token` 兜底
 3. 若仍失败，可能是 WAF 升级，请等待插件更新或提 issue
 

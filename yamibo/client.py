@@ -17,6 +17,7 @@ SCRIPT_SRC_RE = re.compile(r'<script[^>]+src="([^"]*nox[^"]*\.js)"')
 
 TOKEN_TTL = 600  # 秒；观察有效期约 20-30 分钟，10 分钟预刷新
 SOLVE_BACKOFF_SEC = 60  # 求解失败后的退避窗口；WAF 故障期间避免请求量放大
+CHALLENGE_PATH = "/plugin.php?id=zqlj_sign"  # WAF 仅对 plugin.php 下发挑战，首页/帖子页已直接 200
 
 
 class ForumError(Exception):
@@ -29,6 +30,10 @@ class NotLoggedInError(ForumError):
 
 class WafError(ForumError):
     pass
+
+
+class _NoChallenge(Exception):
+    """探测页面未返回挑战脚本（可能是旧 token 仍被服务端接受，或该接口无需挑战）。"""
 
 
 class ForumClient:
@@ -107,18 +112,30 @@ class ForumClient:
         assert self._session is not None
         self._session.cookie_jar.update_cookies(cookies, response_url=URL(self._base))
 
-    async def refresh_token(self) -> bool:
+    async def refresh_token(self, challenge_html: str | None = None, *, force: bool = False) -> bool:
         """解一次挑战，更新 nox_jst_v1。
 
-        返回是否持有（新）token。多调度循环并发调用时共用一把锁，只有一个协程真正求解；
+        返回是否持有可用的（新）token。多调度循环并发调用时共用一把锁，只有一个协程真正求解；
         求解失败记录失败时刻，退避窗口内不再重试，避免 WAF 故障期间请求量放大。
+        challenge_html 来自实际的 405 挑战响应；此时 force 重新求解（即使本地 TTL 未过期）。
+        探测页面未返回挑战（_NoChallenge）不算求解失败：若持有 token 则视为服务端仍接受并续期 TTL。
         """
         async with self._token_lock:
-            if self._nox_token is not None and time.monotonic() - self._token_solved_at <= TOKEN_TTL:
+            if not force and self._nox_token is not None and time.monotonic() - self._token_solved_at <= TOKEN_TTL:
                 return True
             if time.monotonic() - self._solve_fail_at < SOLVE_BACKOFF_SEC:
                 return False  # 退避期内不求解，也不宣称持有可用的新 token
-            token = await self._solve()
+            probe = challenge_html is None
+            try:
+                token = await (self._solve() if probe else self._solve(challenge_html))
+            except _NoChallenge:
+                if probe:
+                    if self._nox_token is not None:
+                        self._token_solved_at = time.monotonic()  # 旧 token 仍被接受
+                        return True
+                    return False
+                self._solve_fail_at = time.monotonic()
+                return False
             if token:
                 self._nox_token = token
                 self._token_solved_at = time.monotonic()
@@ -127,20 +144,22 @@ class ForumClient:
                 self._solve_fail_at = time.monotonic()
             return token is not None
 
-    async def _solve(self) -> str | None:
+    async def _solve(self, challenge_html: str | None = None) -> str | None:
+        """从挑战页提取并执行脚本；无挑战页时抛 _NoChallenge。"""
         assert self._session is not None
-        try:
-            resp = await self._session.get(self._base + "/")
-            text = await resp.text()
-        except Exception:
-            return None
-        m = SCRIPT_SRC_RE.search(text)
+        if challenge_html is None:
+            try:
+                resp = await self._session.get(self._base + CHALLENGE_PATH)
+                challenge_html = await self._read_text(resp)
+            except Exception:
+                return None
+        m = SCRIPT_SRC_RE.search(challenge_html)
         if not m:
-            return None
+            raise _NoChallenge
         script_url = self._base + m.group(1)
         try:
             resp2 = await self._session.get(script_url)
-            script = await resp2.text()
+            script = await self._read_text(resp2)
         except Exception:
             return None
         return self._solver.solve_script(script)
@@ -163,7 +182,8 @@ class ForumClient:
         url = path if path.startswith("http") else self._base + path
         resp = await self._session.get(url)
         if resp.status == 405 and retry_waf:
-            refreshed = await self.refresh_token()
+            challenge_html = await self._read_text(resp)
+            refreshed = await self.refresh_token(challenge_html=challenge_html, force=True)
             if not refreshed:
                 raise WafError("WAF 挑战求解失败（退避中），请稍后再试或配置 manual_nox_token 兜底")
             resp = await self._session.get(url)
