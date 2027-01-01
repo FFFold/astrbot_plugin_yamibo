@@ -193,14 +193,18 @@ def test_fmt_comic_header():
 
 
 def test_fmt_list_threads():
+    cur = datetime.now(TZ).strftime("%Y")
+    prev = str(int(cur) - 1)
     items = [
-        ThreadSummary(tid=1, title="短标题", author="甲", last_reply_time="2026-8-7 18:21"),
-        ThreadSummary(tid=2, title="标题", author="乙", last_reply_time="2020-5-11 18:00"),
+        ThreadSummary(tid=1, title="短标题", author="甲", last_reply_time=f"{cur}-8-7 18:21"),
+        ThreadSummary(tid=2, title="标题", author="乙", last_reply_time=f"{prev}-5-11 18:00"),
     ]
     out = fmt_list("貼圖區 · 第1页", items)
     assert "【貼圖區 · 第1页】" in out
     assert "1. 短标题 — 甲 (08-07) https://bbs.yamibo.com/thread-1-1-1.html" in out
-    assert "2. 标题 — 乙 (2020-05-11) https://bbs.yamibo.com/thread-2-1-1.html" in out
+    assert (
+        f"2. 标题 — 乙 ({prev}-05-11) https://bbs.yamibo.com/thread-2-1-1.html" in out
+    )
 
 
 def test_fmt_list_hot():
