@@ -2,6 +2,13 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.9] - 2027-01-01
+
+### 修复
+
+- **漫画 PDF 打包遇空图片/非图片响应失败**：论坛 CDN 可能对附件返回 `200` 但内容为空（`Content-Length: 0`）或 HTML 等非图片内容，导致 `漫画 … pdf` 整本失败并提示 `cannot read input image (not jpeg2000). PIL: error reading image: cannot identify image file`；现在下载和复用缓存前会先校验图片，遇到无效内容自动加查询参数重试一次以绕过 CDN 坏缓存，仍无效则跳过并计入失败数量；`build_pdf` 遇到不可读文件会明确报出文件名
+- **日期相关测试失效**：`test_fmt_list_threads` 曾硬编码 2026 年日期断言，跨年后失败；现改为按当前东八区年份动态生成断言
+
 ## [0.2.8] - 2026-12-15
 
 ### 修复

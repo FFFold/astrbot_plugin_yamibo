@@ -57,6 +57,10 @@ Discuz 的登录态校验依赖 `auth + saltkey` 的组合。只填 `auth` 会�
 
 超过配置 `comic.max_file_size_mb`（默认 45MB，考虑 Telegram 50MB 限制）会提示无法发送。可调低 `max_pages` 限制页数。
 
+### PDF 打包报 `cannot read input image` / `cannot identify image file`？
+
+旧版本遇到论坛 CDN 返回的空响应或非图片内容（如被缓存的 `Content-Length: 0` 附件）会导致整本打包失败。0.2.9 起会先校验图片内容，自动绕过 CDN 坏缓存重试一次；无效图片会被跳过，并在聊天中提示失败数量，AstrBot 日志会记录具体 URL 与原因。
+
 ### 容器部署时协议端读不到文件？
 
 AstrBot 与协议端分容器部署时，把 `comic.workdir` 配置为两者**共享卷**的目录（如 `/data/shared/yamibo`），生成的 PDF 会写入该目录。
