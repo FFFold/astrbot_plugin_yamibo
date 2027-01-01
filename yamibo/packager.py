@@ -36,22 +36,15 @@ def ensure_safe_filename(name: str) -> str:
     return SAFE_NAME_RE.sub("", name).strip() or "untitled"
 
 
-def _is_valid_image_bytes(data: bytes) -> bool:
+def _check_image(src: bytes | Path) -> str | None:
+    """校验图片可被 Pillow 识别；有效返回 None，否则返回错误说明。"""
     try:
-        with Image.open(BytesIO(data)) as im:
+        source = BytesIO(src) if isinstance(src, bytes) else src
+        with Image.open(source) as im:
             im.verify()
-        return True
-    except Exception:
-        return False
-
-
-def _is_valid_image_file(path: Path) -> bool:
-    try:
-        with Image.open(path) as im:
-            im.verify()
-        return True
-    except Exception:
-        return False
+        return None
+    except Exception as e:
+        return str(e) or type(e).__name__
 
 
 def build_forward_chunks(files: list[Path], *, reserve: int = 0) -> list[list[Path]]:
@@ -149,9 +142,15 @@ class Packager:
             ext = Path(url.split("?", 1)[0]).suffix or ".jpg"
             dest = out_dir / f"{index:04d}{ext}"
             if dest.exists() and dest.stat().st_size > 0:
-                if _is_valid_image_file(dest):
+                err = _check_image(dest)
+                if err is None:
                     return dest
-                dest.unlink(missing_ok=True)  # 旧缓存可能是错误页/损坏图，丢弃重下
+                logger.warning("yamibo: 缓存图片无效，重新下载: %s (%s)", dest.name, err)
+                # 旧缓存可能是错误页/损坏图，丢弃重下；文件被占用时留给后续 os.replace 失败计数
+                try:
+                    dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
             headers = {"Referer": referer} if referer else {}
             tmp = out_dir / f"{index:04d}{ext}.tmp"
             cache_bust = False
@@ -162,24 +161,25 @@ class Packager:
                     # 加查询参数跳过缓存，让回源拿到真实图片
                     sep = "&" if "?" in url else "?"
                     request_url = f"{url}{sep}_yamibo_retry=1"
-                async with sem:
-                    try:
+                try:
+                    async with sem:
                         async with self._session.get(request_url, headers=headers, timeout=30) as resp:
                             if resp.status != 200:
                                 return None
                             data = await resp.read()
-                        # 论坛/防盗链/WAF 可能以 200 返回 HTML/空内容等非图片数据，
-                        # 必须在落盘前校验，否则一张坏图会让整个 PDF 打包失败
-                        if not _is_valid_image_bytes(data):
-                            logger.warning("yamibo: 图片响应不是有效图片，重试/跳过: %s", url)
-                            cache_bust = True
-                            continue
-                        tmp.write_bytes(data)
-                        os.replace(tmp, dest)
-                        return dest
-                    except Exception:
-                        tmp.unlink(missing_ok=True)
+                    # 论坛/防盗链/WAF 可能以 200 返回 HTML/空内容等非图片数据，
+                    # 必须在落盘前校验，否则一张坏图会让整个 PDF 打包失败
+                    err = _check_image(data)
+                    if err is not None:
+                        logger.warning("yamibo: 图片响应不是有效图片，重试/跳过: %s (%s)", url, err)
+                        cache_bust = True
                         continue
+                    tmp.write_bytes(data)
+                    os.replace(tmp, dest)
+                    return dest
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    continue
             return None
 
         results = await asyncio.gather(*(one(i, u) for i, u in enumerate(urls)))

@@ -261,6 +261,33 @@ async def test_download_retries_non_image_then_succeeds(tmp_path):
     assert res.files[0].read_bytes() == img
 
 
+async def test_download_rejects_empty_body_after_retry(tmp_path):
+    sess = FakeSession({
+        IMG_URL: [FakeResp(data=b"")],
+        IMG_URL + "?_yamibo_retry=1": [FakeResp(data=b"")],
+    })
+    p = Packager(sess, workdir=tmp_path)
+    res = await p.download_images([IMG_URL], "c_empty")
+    assert res.failed == 1
+    assert res.files == []
+    assert len(sess.attempts) == 2
+    assert not list((tmp_path / "c_empty").iterdir())
+
+
+async def test_download_retry_appends_ampersand_for_query_url(tmp_path):
+    url = "https://bbs.yamibo.com/data/attachment/forum/a.jpg?foo=bar"
+    img = _png_bytes()
+    sess = FakeSession({
+        url: [FakeResp(data=b"")],
+        url + "&_yamibo_retry=1": [FakeResp(data=img)],
+    })
+    p = Packager(sess, workdir=tmp_path)
+    res = await p.download_images([url], "c_query")
+    assert res.failed == 0
+    assert res.files[0].read_bytes() == img
+    assert sess.attempts[1] == url + "&_yamibo_retry=1"
+
+
 async def test_download_replaces_corrupt_cached_file(tmp_path):
     d = tmp_path / "c_cache"
     d.mkdir()
@@ -271,6 +298,21 @@ async def test_download_replaces_corrupt_cached_file(tmp_path):
     res = await p.download_images([IMG_URL], "c_cache")
     assert res.failed == 0
     assert res.files[0].read_bytes() == img
+
+
+async def test_download_corrupt_cache_with_failed_redownload(tmp_path):
+    d = tmp_path / "c_fail"
+    d.mkdir()
+    (d / "0000.jpg").write_bytes(b"<html>old bad page</html>")
+    sess = FakeSession({
+        IMG_URL: [FakeResp(data=b"")],
+        IMG_URL + "?_yamibo_retry=1": [FakeResp(data=b"")],
+    })
+    p = Packager(sess, workdir=tmp_path)
+    res = await p.download_images([IMG_URL], "c_fail")
+    assert res.failed == 1
+    assert res.files == []
+    assert not list(d.iterdir())
 
 
 async def test_download_failure_counted(tmp_path):
