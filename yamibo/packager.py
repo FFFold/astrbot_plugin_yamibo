@@ -1,17 +1,21 @@
 """图片下载与打包：PDF 合并、合并转发节点分批、ZIP。"""
 
 import asyncio
+import logging
 import os
 import re
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 
 import img2pdf
 from PIL import Image, ImageOps
 
 from yamibo.utils import FORWARD_CHUNK, chunk_list, fmt_comic_header
+
+logger = logging.getLogger(__name__)
 
 SAFE_NAME_RE = re.compile(r'[\\/:*?"<>|]')
 
@@ -30,6 +34,24 @@ class DownloadResult:
 
 def ensure_safe_filename(name: str) -> str:
     return SAFE_NAME_RE.sub("", name).strip() or "untitled"
+
+
+def _is_valid_image_bytes(data: bytes) -> bool:
+    try:
+        with Image.open(BytesIO(data)) as im:
+            im.verify()
+        return True
+    except Exception:
+        return False
+
+
+def _is_valid_image_file(path: Path) -> bool:
+    try:
+        with Image.open(path) as im:
+            im.verify()
+        return True
+    except Exception:
+        return False
 
 
 def build_forward_chunks(files: list[Path], *, reserve: int = 0) -> list[list[Path]]:
@@ -114,7 +136,7 @@ class Packager:
     ) -> DownloadResult:
         """并发下载图片到 workdir/prefix/，返回 DownloadResult。
 
-        单张失败重试 1 次（仅网络异常，非 200 不重试）；先写 .tmp 再原子 rename，
+        单张失败重试 1 次（网络异常或 200 返回非图片内容；非 200 不重试）；先写 .tmp 再原子 rename，
         崩溃残留的半截文件不会以正式文件名出现，也不会被复用。
         """
         if not urls:
@@ -127,16 +149,31 @@ class Packager:
             ext = Path(url.split("?", 1)[0]).suffix or ".jpg"
             dest = out_dir / f"{index:04d}{ext}"
             if dest.exists() and dest.stat().st_size > 0:
-                return dest
+                if _is_valid_image_file(dest):
+                    return dest
+                dest.unlink(missing_ok=True)  # 旧缓存可能是错误页/损坏图，丢弃重下
             headers = {"Referer": referer} if referer else {}
             tmp = out_dir / f"{index:04d}{ext}.tmp"
-            for _ in range(2):  # 网络异常重试 1 次
+            cache_bust = False
+            for _ in range(2):  # 失败重试 1 次
+                request_url = url
+                if cache_bust:
+                    # 部分附件会被 CDN 缓存成 200 + Content-Length: 0 的坏响应，
+                    # 加查询参数跳过缓存，让回源拿到真实图片
+                    sep = "&" if "?" in url else "?"
+                    request_url = f"{url}{sep}_yamibo_retry=1"
                 async with sem:
                     try:
-                        async with self._session.get(url, headers=headers, timeout=30) as resp:
+                        async with self._session.get(request_url, headers=headers, timeout=30) as resp:
                             if resp.status != 200:
                                 return None
                             data = await resp.read()
+                        # 论坛/防盗链/WAF 可能以 200 返回 HTML/空内容等非图片数据，
+                        # 必须在落盘前校验，否则一张坏图会让整个 PDF 打包失败
+                        if not _is_valid_image_bytes(data):
+                            logger.warning("yamibo: 图片响应不是有效图片，重试/跳过: %s", url)
+                            cache_bust = True
+                            continue
                         tmp.write_bytes(data)
                         os.replace(tmp, dest)
                         return dest
@@ -165,8 +202,8 @@ class Packager:
         会抛 AlphaChannelError。这类图合成白底转 RGB PNG 后再交给 img2pdf。"""
         try:
             im = Image.open(src)
-        except Exception:
-            return src  # 交给 img2pdf 自行判断/报错
+        except Exception as e:
+            raise ValueError(f"无法读取图片 {src.name}：{e}") from e
         with im:
             has_alpha = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
             if not has_alpha or im.format in _ALPHA_NATIVE_FORMATS:

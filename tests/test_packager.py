@@ -2,7 +2,10 @@ import os
 import struct
 import time
 import zipfile
+import zlib
 from pathlib import Path
+
+import pytest
 
 from yamibo.packager import (
     Packager,
@@ -159,9 +162,7 @@ def test_ensure_safe_filename():
     assert ensure_safe_filename("正常标题") == "正常标题"
 
 
-def _make_png(path: Path, color: tuple) -> None:
-    import zlib
-
+def _png_bytes(color: tuple = (255, 0, 0)) -> bytes:
     def chunk(tag: bytes, data: bytes) -> bytes:
         c = struct.pack(">I", len(data)) + tag + data
         return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
@@ -170,13 +171,16 @@ def _make_png(path: Path, color: tuple) -> None:
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
     row = b"\x00" + bytes(color) * w
     raw = row * h
-    data = (
+    return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", ihdr)
         + chunk(b"IDAT", zlib.compress(raw))
         + chunk(b"IEND", b"")
     )
-    path.write_bytes(data)
+
+
+def _make_png(path: Path, color: tuple) -> None:
+    path.write_bytes(_png_bytes(color))
 
 
 def test_pdf_build(tmp_path):
@@ -197,6 +201,13 @@ def test_pdf_build_alpha_webp(tmp_path):
     assert out.read_bytes().startswith(b"%PDF")
 
 
+def test_pdf_build_unreadable_file_reports_name(tmp_path):
+    bad = tmp_path / "broken.jpg"
+    bad.write_bytes(b"<html>error page</html>")
+    with pytest.raises(ValueError, match="broken.jpg"):
+        Packager.build_pdf([bad], tmp_path / "out.pdf")
+
+
 def test_zip_build(tmp_path):
     p1 = tmp_path / "a.png"
     _make_png(p1, (1, 2, 3))
@@ -211,14 +222,55 @@ def test_cleanup_older_than_missing_dir(tmp_path):
 # ---- 下载：失败统计 / 重试 / 原子写 ----
 
 async def test_download_success_no_tmp_left(tmp_path):
-    sess = FakeSession({IMG_URL: [FakeResp(data=b"img-a")]})
+    img = _png_bytes()
+    sess = FakeSession({IMG_URL: [FakeResp(data=img)]})
     p = Packager(sess, workdir=tmp_path, concurrency=2)
     res = await p.download_images([IMG_URL], "c1")
     assert res.total == 1
     assert res.failed == 0
     assert len(res.files) == 1
-    assert res.files[0].read_bytes() == b"img-a"
+    assert res.files[0].read_bytes() == img
     assert not list((tmp_path / "c1").glob("*.tmp"))
+
+
+async def test_download_rejects_non_image_response(tmp_path):
+    html = b"<html>need login</html>"
+    sess = FakeSession({
+        IMG_URL: [FakeResp(data=html)],
+        IMG_URL + "?_yamibo_retry=1": [FakeResp(data=html)],
+    })
+    p = Packager(sess, workdir=tmp_path)
+    res = await p.download_images([IMG_URL], "c_bad")
+    assert res.failed == 1
+    assert res.files == []
+    assert len(sess.attempts) == 2  # 非图片响应重试 1 次（带缓存绕过参数）后放弃
+    assert sess.attempts[1].endswith("?_yamibo_retry=1")
+    assert not list((tmp_path / "c_bad").iterdir())
+
+
+async def test_download_retries_non_image_then_succeeds(tmp_path):
+    html = b"<html>waf challenge</html>"
+    img = _png_bytes()
+    sess = FakeSession({
+        IMG_URL: [FakeResp(data=html)],
+        IMG_URL + "?_yamibo_retry=1": [FakeResp(data=img)],
+    })
+    p = Packager(sess, workdir=tmp_path)
+    res = await p.download_images([IMG_URL], "c_retry")
+    assert res.failed == 0
+    assert res.files[0].read_bytes() == img
+
+
+async def test_download_replaces_corrupt_cached_file(tmp_path):
+    d = tmp_path / "c_cache"
+    d.mkdir()
+    (d / "0000.jpg").write_bytes(b"<html>old bad page</html>")
+    img = _png_bytes()
+    sess = FakeSession({IMG_URL: [FakeResp(data=img)]})
+    p = Packager(sess, workdir=tmp_path)
+    res = await p.download_images([IMG_URL], "c_cache")
+    assert res.failed == 0
+    assert res.files[0].read_bytes() == img
 
 
 async def test_download_failure_counted(tmp_path):
@@ -233,11 +285,12 @@ async def test_download_failure_counted(tmp_path):
 
 async def test_download_retries_once_on_exception(tmp_path):
     url = "https://bbs.yamibo.com/flaky.jpg"
-    sess = FakeSession({url: [FakeResp(exc=RuntimeError("net")), FakeResp(data=b"retried")]})
+    img = _png_bytes((0, 255, 0))
+    sess = FakeSession({url: [FakeResp(exc=RuntimeError("net")), FakeResp(data=img)]})
     p = Packager(sess, workdir=tmp_path)
     res = await p.download_images([url], "c3")
     assert res.failed == 0
-    assert res.files[0].read_bytes() == b"retried"
+    assert res.files[0].read_bytes() == img
     assert len(sess.attempts) == 2
 
 
@@ -253,7 +306,8 @@ async def test_download_http_error_not_retried(tmp_path):
 
 
 async def test_download_reuses_complete_file(tmp_path):
-    sess = FakeSession({IMG_URL: [FakeResp(data=b"img-a")]})
+    img = _png_bytes()
+    sess = FakeSession({IMG_URL: [FakeResp(data=img)]})
     p = Packager(sess, workdir=tmp_path, concurrency=2)
     await p.download_images([IMG_URL], "c5")
     # 远端不可用时，已完成的本地文件直接复用、不重新请求
